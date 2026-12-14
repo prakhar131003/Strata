@@ -105,6 +105,31 @@ class BasisHeads(nn.Module):
         corr = (bh * c.unsqueeze(-1)).sum(1)
         return self.stale_scale[horizon].unsqueeze(-1) * stale_logits + corr + self.bias_tl[tl]
 
+class BiasHor(nn.Module):
+    """Per-(target-layer, horizon) bias + per-(target-layer, horizon) stale scale. 41,120 params."""
+    use_stale = True
+    def __init__(self, **kw):
+        super().__init__()
+        self.bias_tld = nn.Parameter(torch.zeros(NL, 4, NE))
+        self.scale_tld = nn.Parameter(torch.ones(NL, 4))
+    def nparams(self): return sum(p.numel() for p in self.parameters())
+    def forward(self, x, src_layer, horizon, stale_logits, traj_ids=None):
+        tl = (src_layer + horizon + 1).clamp(max=NL-1)
+        return self.scale_tld[tl, horizon].unsqueeze(-1) * stale_logits + self.bias_tld[tl, horizon]
+
+class BiasQuad(nn.Module):
+    """scale_d * s + quad_d * s^2 + bias[target]. 10,248 params."""
+    use_stale = True
+    def __init__(self, **kw):
+        super().__init__()
+        self.bias_tl = nn.Parameter(torch.zeros(NL, NE))
+        self.stale_scale = nn.Parameter(torch.ones(4))
+        self.quad = nn.Parameter(torch.zeros(4))
+    def nparams(self): return sum(p.numel() for p in self.parameters())
+    def forward(self, x, src_layer, horizon, stale_logits, traj_ids=None):
+        tl = (src_layer + horizon + 1).clamp(max=NL-1)
+        return self.stale_scale[horizon].unsqueeze(-1) * stale_logits + self.quad[horizon].unsqueeze(-1) * stale_logits**2 + self.bias_tl[tl]
+
 class TrajBias(nn.Module):
     """bias-only + co-occurrence correction from already-routed experts (ids at src, src-1 layers)."""
     use_stale = True

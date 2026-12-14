@@ -69,6 +69,10 @@ def main():
     if args.variant == "notraj": kw["traj"] = 0
     if args.variant == "biasonly":
         from model import BiasOnly; model = BiasOnly().to(dev); kw = {}
+    elif args.variant == "biashor":
+        from model import BiasHor; model = BiasHor().to(dev); kw = {}
+    elif args.variant == "biasquad":
+        from model import BiasQuad; model = BiasQuad().to(dev); kw = {}
     elif args.variant == "trajbias":
         from model import TrajBias; model = TrajBias().to(dev); kw = {}
     elif args.variant == "ssrcbias":
