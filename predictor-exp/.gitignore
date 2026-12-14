@@ -1,0 +1,8 @@
+# Generated data / checkpoints (regenerate with the scripts here; see README.md)
+*.npy
+*.npz
+*.xf
+*.pt
+flood.bin
+serve-config-*.json
+__pycache__/

@@ -374,6 +374,12 @@ private:
     int64_t n_embd_ = 0, n_expert_ = 0;
     int k_ = 10;
     int depth_ = 1;
+    // STRATA_PREDICTOR_BIAS (local experiment): optional learned per-target-layer expert bias +
+    // per-horizon stale-logit scale, applied to the predicted logits before the top-k cut.
+    // File: magic "PB01", u32 n_layers, u32 n_expert, f32 scale[4], f32 bias[n_layers][n_expert].
+    std::vector<float> pred_bias_;
+    float pred_scale_[4] = {1.f, 1.f, 1.f, 1.f};
+    bool pred_on_ = false;
     ExpertSource* src_ = nullptr;
     std::thread thread_;
     std::mutex mu_;

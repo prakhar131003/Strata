@@ -3578,6 +3578,34 @@ bool RouterLookahead::start(std::vector<std::vector<uint16_t>> routers, int64_t 
     routers_ = std::move(routers);
     n_embd_ = n_embd;
     n_expert_ = n_expert;
+    {   // STRATA_PREDICTOR_BIAS: optional learned bias+scale over the predicted logits (see header)
+        const char* pb = std::getenv("STRATA_PREDICTOR_BIAS");
+        if (pb != nullptr && *pb != '\0') {
+            std::FILE* pf = std::fopen(pb, "rb");
+            if (pf != nullptr) {
+                uint32_t magic = 0, nl = 0, ne = 0;
+                float scales[4] = {1.f, 1.f, 1.f, 1.f};
+                bool ok = std::fread(&magic, 4, 1, pf) == 1 && magic == 0x31304250u;  // 'P','B','0','1' LE
+                ok = ok && std::fread(&nl, 4, 1, pf) == 1 && std::fread(&ne, 4, 1, pf) == 1;
+                ok = ok && std::fread(scales, 4, 4, pf) == 4;
+                std::vector<float> bias;
+                if (ok && nl == routers_.size() && ne == (uint32_t) n_expert_) {
+                    bias.assign((size_t) nl * ne, 0.f);
+                    ok = std::fread(bias.data(), 4, bias.size(), pf) == bias.size();
+                } else ok = false;
+                std::fclose(pf);
+                if (ok) {
+                    pred_bias_ = std::move(bias);
+                    for (int i = 0; i < 4; ++i) pred_scale_[i] = scales[i];
+                    pred_on_ = true;
+                    std::fprintf(stderr, "strata lookahead: predictor bias loaded (%u layers, scales %.3f %.3f %.3f %.3f)\n",
+                                 nl, pred_scale_[0], pred_scale_[1], pred_scale_[2], pred_scale_[3]);
+                } else {
+                    std::fprintf(stderr, "strata lookahead: predictor bias file %s rejected (shape/magic mismatch)\n", pb);
+                }
+            }
+        }
+    }
     k_ = k < 1 ? 1 : k > (int) n_expert ? (int) n_expert : k;
     src_ = src;
     x_.assign((size_t) (8 * n_embd), 0.f);
@@ -3775,6 +3803,14 @@ void RouterLookahead::run() {
             }
         }
 #endif
+        if (pred_on_) {   // learned per-target-layer bias + per-horizon scale (STRATA_PREDICTOR_BIAS)
+            const float sc = pred_scale_[dj < 4 ? dj : 3];
+            const float* brow = pred_bias_.data() + (size_t) layer * (size_t) n_expert_;
+            for (int64_t t = 0; t < nt; ++t) {
+                float* lt = logits.data() + (size_t) t * (size_t) n_expert_;
+                for (int64_t e = 0; e < n_expert_; ++e) lt[e] = sc * lt[e] + brow[e];
+            }
+        }
         const int kmax = stats_on_ ? (int) std::min<int64_t>(k_ + 10, n_expert_) : k_;
         const int ks[3] = {k_, (int) std::min<int64_t>(k_ + 4, n_expert_), kmax};
         std::vector<uint64_t> sm;
@@ -5502,6 +5538,59 @@ int tail_skip_rank() {
 }
 void set_tail_skip_rank(int r) { g_tail_skip_rank.store(r > 0 && r < 10 ? r : 0, std::memory_order_relaxed); }
 
+// STRATA_CAPTURE_XF=<path>: offline training-data capture for expert-routing predictors (local experiment,
+// not part of upstream). Appends one record per (window, layer): step, layer, n_tok, k, n_tok x embd bf16
+// rows of x_f (the router input the CPU pool received), then n_tok*k int32 routed ids. Header once:
+// magic "XF01", embd. No-op unless the env var is set.
+namespace {
+struct XfCapture {
+    std::mutex mu;
+    std::FILE* f = nullptr;
+    bool tried = false;
+    uint32_t next_step = 0, cur_step = 0;
+    uint64_t records = 0;
+    void record(int64_t layer, const float* x, int64_t n_tok, const int32_t* ids, int64_t k) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (!tried) {
+            tried = true;
+            const char* p = std::getenv("STRATA_CAPTURE_XF");
+            if (p != nullptr && *p != '\0') {
+                f = std::fopen(p, "wb");
+                if (f != nullptr) {
+                    const uint32_t magic = 0x01304658u;  // 'X','F','0','1' little-endian
+                    const uint32_t embd = (uint32_t) strata::kernels::cpu::H;
+                    std::fwrite(&magic, 4, 1, f);
+                    std::fwrite(&embd, 4, 1, f);
+                    std::setvbuf(f, nullptr, _IOFBF, 1 << 20);
+                }
+            }
+        }
+        if (f == nullptr || x == nullptr || ids == nullptr || n_tok <= 0 || k <= 0) return;
+        if (layer == 0) cur_step = next_step++;
+        const int64_t embd = strata::kernels::cpu::H;
+        const uint32_t hdr[4] = {cur_step, (uint32_t) layer, (uint32_t) n_tok, (uint32_t) k};
+        std::fwrite(hdr, 4, 4, f);
+        std::vector<uint16_t> row((size_t) embd);
+        for (int64_t t = 0; t < n_tok; ++t) {
+            const float* src = x + (size_t) t * (size_t) embd;
+            for (int64_t i = 0; i < embd; ++i) {  // round-to-nearest bf16, as the router's own cast
+                uint32_t bits;
+                std::memcpy(&bits, src + i, 4);
+                const uint32_t r = bits + 0x7fffu + ((bits >> 16) & 1u);
+                row[(size_t) i] = (uint16_t) (r >> 16);
+            }
+            std::fwrite(row.data(), 2, (size_t) embd, f);
+        }
+        std::fwrite(ids, 4, (size_t) (n_tok * k), f);
+        if ((++records & 0x3f) == 0) std::fflush(f);
+    }
+};
+inline void xf_capture_record(int64_t layer, const float* x, int64_t n_tok, const int32_t* ids, int64_t k) {
+    static XfCapture cap;
+    cap.record(layer, x, n_tok, ids, k);
+}
+}  // namespace
+
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out, strata::kernels::cpu::NativeArithmetic arithmetic) {
     using namespace strata::kernels::cpu;
@@ -5519,6 +5608,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         }
         d.lookahead->submit(d.layers, x_f, n_tok, d.host_res);   // CS-T: warm layer + 1
     }
+    xf_capture_record(d.layers, x_f, n_tok, ids, k);   // STRATA_CAPTURE_XF: no-op unless set
     if (k < 1 || n_tok * k > kMaxWindowEntries) {
         d.failed = true;
         d.fail = "a verify window routes more entries than the expert pool's window tables hold";
