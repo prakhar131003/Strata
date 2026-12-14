@@ -295,3 +295,27 @@ The bias table is model/quant-specific — retrain per GGUF revision.
   (`warm_scored`) rather than raw logit bias — behavior is equivalent for the top-k cut.
 - The capture hook stores bf16 `x_f`; a future hook could also store the token id per row,
   enabling token-embedding trajectory features at the same parameter budget.
+
+## 12. Addendum: SoloSpec self-speculative drafter (in training)
+
+After the bias predictor, the next experiment targets decode speed directly: train a
+SoloSpec-style LoRA "diffusion drafter" for this exact GSQ-RCO model (adapter-on parallel
+block draft + adapter-off causal verify, expected-length + CE losses; method: NVIDIA
+SoloSpec, MIT code in `solospec-test/SoloSpec/`).
+
+Verified setup facts on this machine:
+
+- Unsloth GGUF training loads the local GSQ-RCO IQ3_XXS shards directly
+  (`gguf_packed=True`, `offload_layers=40`); all tensor types are standard GGML quants.
+- Plain LoRA step: 3.0 s steady-state per 256-token step at rank 16, peak VRAM 3.66 GB,
+  loss decreasing. Rank 128 (attention+GDN) = **114.0M trainable params**.
+- Adapter toggle (`disable_adapter`) is exact; bidirectional draft masks are honored by the
+  packed attention; `<|fim_pad|>` (248063) is the draft mask token.
+- Trainer (`solospec-test/solo_train.py`, adapted from NVIDIA's MIT trainer): full-sequence
+  forwards instead of persistent KV caches (GDN-safe), hard top-1 carry tokens (packed
+  offload wrapper only handles the `input_ids` path), resumable checkpoints every 5 steps
+  (adapter + AdamW8bit state + slot token lists + carry). Smoke + resume verified.
+- Training is run in resumable chunks (machine shutdowns between sessions lose ≤5 steps);
+  see `solospec-test/TRAINING.md` for launch/resume commands and the acceptance gate:
+  integrate into Strata (replacing/augmenting the blk.40 MTP drafter) only if held-out
+  acceptance reaches ~4+ tokens/block, vs MTP's current ~2.5–3 tokens/window.

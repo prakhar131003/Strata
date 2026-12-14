@@ -1,0 +1,5 @@
+SoloSpec/
+.venv/
+rpm/
+runs/
+__pycache__/
