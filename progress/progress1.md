@@ -296,6 +296,13 @@ The bias table is model/quant-specific — retrain per GGUF revision.
 - The capture hook stores bf16 `x_f`; a future hook could also store the token id per row,
   enabling token-embedding trajectory features at the same parameter budget.
 
+## Detailed expert-prefetch methodology
+
+The complete methodology for increasing expert-prefetch accuracy — including the
+capture format, training procedure, exact engine diff/code, evaluation,
+significance analysis, rejected alternatives, and reproduction commands — is
+documented separately in [`progress2-expert-prefetch-accuracy.md`](progress2-expert-prefetch-accuracy.md).
+
 ## 12. Addendum: SoloSpec self-speculative drafter (in training)
 
 After the bias predictor, the next experiment targets decode speed directly: train a
